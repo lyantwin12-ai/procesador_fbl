@@ -35,10 +35,13 @@ def limpiar_a_float(valor_str):
     if "\\" in v:
         v = v.split("\\")[0]
 
-    if "," in v and "." not in v:
+    # Formato europeo/latino: el punto (.) es separador de miles y la coma (,) es decimal
+    if "." in v and "," in v:
+        v = v.replace(".", "").replace(",", ".")
+    elif "." in v:
+        v = v.replace(".", "")
+    elif "," in v:
         v = v.replace(",", ".")
-    elif "," in v and "." in v:
-        v = v.replace(",", "")
 
     try:
         return float(v)
