@@ -89,14 +89,11 @@ def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
                 pass
 
     hoja_vuelo = f"{vuelo}_{fecha_vuelo}"
-    texto_upper = texto_completo.upper()
-
-    # Solo activar modo tabla cuando realmente es un Capacity Cut / Document Number
-    es_capacity_cut = "CAPACITY CUT" in texto_upper or "DOCUMENT NUMBER" in texto_upper
+    es_capacity_cut = "CAPACITY CUT" in texto_completo.upper() or "DOCUMENT NUMBER" in texto_completo.upper()
     dict_registros = {}
 
-    # 2. MODO CAPACITY CUT / TABLAS ESTRUCTURADAS
-    if es_capacity_cut and tablas_paginas:
+    # 2. EXTRAER REGISTROS CON SOPORTE MULTILÍNEA
+    if es_capacity_cut:
         awb_actual = None
         for tabla in tablas_paginas:
             idx_pcs_col = -1
@@ -106,37 +103,26 @@ def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
                 fila_l = [c.replace('\n', ' ').strip() if c else "" for c in fila]
                 for idx, celda in enumerate(fila_l):
                     celda_upper = celda.upper()
-                    if any(k in celda_upper for k in ("PIECES BOOKED", "PCS BOOKED", "PIECES", "PCS")):
-                        if idx_pcs_col == -1:
-                            idx_pcs_col = idx
-                    elif any(k in celda_upper for k in ("WEIGHT BOOKED", "WT BOOKED", "WEIGHT", "GROSS WT", "PESO")):
-                        if "CHW" not in celda_upper and "CHARGEABLE" not in celda_upper and idx_weight_col == -1:
+                    if "PIECES BOOKED" in celda_upper or "PCS BOOKED" in celda_upper:
+                        idx_pcs_col = idx
+                    elif "WEIGHT BOOKED" in celda_upper or "WT BOOKED" in celda_upper:
+                        if "CHW" not in celda_upper and "CHARGEABLE" not in celda_upper:
                             idx_weight_col = idx
 
             for fila in tabla:
                 fila_l = [c.replace('\n', ' ').strip() if c else "" for c in fila]
+
                 idx_awb = -1
-                awb_detectado = None
-
-                # Soporta AWB dividida ("045" | "58004671") o junta ("006-53659141")
-                for i in range(len(fila_l)):
-                    if i + 1 < len(fila_l) and re.fullmatch(r'\d{3}', fila_l[i]) and re.fullmatch(r'\d{8}', fila_l[i + 1]):
-                        idx_awb = i + 1
-                        awb_detectado = f"{fila_l[i]}-{fila_l[i + 1]}"
-                        break
-                    m_junta = re.search(r'\b(\d{3})\s*-\s*(\d{8})\b', fila_l[i])
-                    if m_junta:
+                for i in range(min(4, len(fila_l) - 1)):
+                    if re.fullmatch(r'\d{3}', fila_l[i]) and re.fullmatch(r'\d{8}', fila_l[i+1]):
                         idx_awb = i
-                        awb_detectado = f"{m_junta.group(1)}-{m_junta.group(2)}"
                         break
 
-                if awb_detectado:
-                    awb_actual = awb_detectado
+                if idx_awb != -1:
+                    awb_actual = f"{fila_l[idx_awb]}-{fila_l[idx_awb+1]}"
                     prioridad = 1
-                    if idx_awb + 1 < len(fila_l) and fila_l[idx_awb + 1].isdigit():
-                        val_p = int(fila_l[idx_awb + 1])
-                        if 1 <= val_p <= 9:
-                            prioridad = val_p
+                    if idx_awb + 2 < len(fila_l) and fila_l[idx_awb+2].isdigit():
+                        prioridad = int(fila_l[idx_awb+2])
 
                     pcs = 0
                     peso = 0.0
@@ -148,7 +134,7 @@ def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
                         peso = limpiar_a_float(fila_l[idx_weight_col])
 
                     if pcs == 0 and peso == 0.0:
-                        nums = [limpiar_a_float(elem) for elem in fila_l[idx_awb + 1:] if limpiar_a_float(elem) > 0]
+                        nums = [limpiar_a_float(elem) for elem in fila_l[idx_awb+3:] if limpiar_a_float(elem) > 0]
                         if len(nums) >= 2:
                             pcs = int(nums[0])
                             peso = nums[1]
@@ -172,30 +158,21 @@ def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
                     if pcs_extra > 0 or peso_extra > 0:
                         dict_registros[awb_actual][4] += pcs_extra
                         dict_registros[awb_actual][5] += peso_extra
-
-    # 3. MODO FBL ESTÁNDAR Y EXCEL EXPORTADO (LÍNEAS DE TEXTO)
-    if not dict_registros:
+    else:
         lineas = texto_completo.splitlines()
         for linea in lineas:
             linea_clean = linea.strip()
-            m_awb = re.search(r'\b(\d{3})\s*-\s*(\d{8})\b', linea_clean)
-            if not m_awb:
-                continue
+            if re.match(r'^\d{3}-\d{8}', linea_clean):
+                tokens = linea_clean.split()
+                awb = tokens[0]
+                prioridad = 1
+                pcs = 0
+                peso = 0.0
 
-            awb = f"{m_awb.group(1)}-{m_awb.group(2)}"
-            # Mantener compatibilidad exacta con tokens cuando la AWB está al inicio
-            tokens = linea_clean[m_awb.start():].split()
-            tokens[0] = awb  # Normalizar por si tenía espacios alrededor del guion
-
-            prioridad = 1
-            pcs = 0
-            peso = 0.0
-
-            # Caso A: FBL estándar con estado HK / WL / BK (lógica original exacta)
-            idx_hk = next((i for i, t in enumerate(tokens) if t in ("HK", "WL", "BK")), None)
-            if idx_hk is not None and idx_hk >= 3:
-                peso = limpiar_a_float(tokens[idx_hk - 2])
-                pcs = int(limpiar_a_float(tokens[idx_hk - 3]))
+                idx_hk = next((i for i, t in enumerate(tokens) if t in ("HK", "WL", "BK")), None)
+                if idx_hk is not None and idx_hk >= 3:
+                    peso = limpiar_a_float(tokens[idx_hk - 2])
+                    pcs = int(limpiar_a_float(tokens[idx_hk - 3]))
 
                 for i in range(1, len(tokens)):
                     if re.fullmatch(r'\d{1,2}', tokens[i]):
@@ -203,41 +180,8 @@ def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
                         if 1 <= val_prio <= 99:
                             prioridad = val_prio
                             break
-            else:
-                # Caso B: PDF exportado de Excel (ej. CUTL71828.xlsx) sin HK/WL/BK
-                resto_tokens = tokens[1:]
-                for t in resto_tokens:
-                    if re.fullmatch(r'\d{1,2}', t):
-                        val_prio = int(t)
-                        if 1 <= val_prio <= 9:
-                            prioridad = val_prio
-                            break
 
-                # Buscar pares de piezas (entero) y peso (decimal o número mayor)
-                numeros = []
-                for t in resto_tokens:
-                    if re.match(r'^[\d,\.]+$', t):
-                        val = limpiar_a_float(t)
-                        if val > 0:
-                            numeros.append((val, "." in t or "," in t))
-
-                # Filtrar la prioridad si quedó como primer número entero pequeño (1-9)
-                if len(numeros) >= 3 and not numeros[0][1] and int(numeros[0][0]) == prioridad:
-                    numeros = numeros[1:]
-
-                if len(numeros) >= 2:
-                    if numeros[0][1] and not numeros[1][1]:
-                        peso = numeros[0][0]
-                        pcs = int(numeros[1][0])
-                    else:
-                        pcs = int(numeros[0][0])
-                        peso = numeros[1][0]
-
-            if awb not in dict_registros:
                 dict_registros[awb] = ["", "", "", prioridad, pcs, peso]
-            else:
-                dict_registros[awb][4] += pcs
-                dict_registros[awb][5] += peso
 
     registros_finales = [[awb] + datos for awb, datos in dict_registros.items()]
     if not registros_finales:
