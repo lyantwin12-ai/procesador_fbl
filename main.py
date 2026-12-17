@@ -35,18 +35,35 @@ def limpiar_a_float(valor_str):
     if "\\" in v:
         v = v.split("\\")[0]
 
-    # Formato europeo/latino: el punto (.) es separador de miles y la coma (,) es decimal
+    # Dejar solo dígitos, coma y punto
+    v = re.sub(r'[^\d,\.]', '', v)
+    if not v:
+        return 0.0
+
     if "." in v and "," in v:
-        v = v.replace(".", "").replace(",", ".")
-    elif "." in v:
-        v = v.replace(".", "")
+        # El último separador define cuál es el decimal
+        if v.rfind(",") > v.rfind("."):
+            v = v.replace(".", "").replace(",", ".")
+        else:
+            v = v.replace(",", "")
     elif "," in v:
-        v = v.replace(",", ".")
+        partes = v.split(",")
+        if len(partes) == 2 and 1 <= len(partes[1]) <= 2:
+            v = f"{partes[0]}.{partes[1]}"
+        else:
+            v = v.replace(",", "")
+    elif "." in v:
+        partes = v.split(".")
+        # Si tiene múltiples puntos o termina en 3 dígitos (ej: 1.215, 3.300, 1.000), es separador de miles
+        if len(partes) > 2 or (len(partes) == 2 and len(partes[1]) == 3):
+            v = v.replace(".", "")
+        # Si termina en 1 o 2 dígitos (ej: 87.00, 102.40), es decimal y se deja igual
 
     try:
         return float(v)
     except ValueError:
         return 0.0
+
 
 def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
     try:
@@ -95,20 +112,29 @@ def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
     es_capacity_cut = "CAPACITY CUT" in texto_completo.upper() or "DOCUMENT NUMBER" in texto_completo.upper()
     dict_registros = {}
 
-    # 2. EXTRAER REGISTROS CON SOPORTE MULTILÍNEA
+    # 2. EXTRAER REGISTROS CON SOPORTE MULTILÍNEA Y COLUMNAS ORIG/DEST/PRODUCT
     if es_capacity_cut:
         awb_actual = None
         for tabla in tablas_paginas:
+            idx_orig_col = -1
+            idx_dest_col = -1
+            idx_prod_col = -1
             idx_pcs_col = -1
             idx_weight_col = -1
 
             for fila in tabla:
-                fila_l = [c.replace('\n', ' ').strip() if c else "" for c in fila]
+                fila_l = [re.sub(r'\s+', ' ', c).strip() if c else "" for c in fila]
                 for idx, celda in enumerate(fila_l):
-                    celda_upper = celda.upper()
-                    if "PIECES BOOKED" in celda_upper or "PCS BOOKED" in celda_upper:
+                    celda_upper = re.sub(r'-\s+', '', celda.upper())
+                    if ("AWB ORIGIN" in celda_upper or celda_upper == "ORIGIN") and idx_orig_col == -1:
+                        idx_orig_col = idx
+                    elif ("AWB DESTINAT" in celda_upper or "DESTINATION" in celda_upper) and idx_dest_col == -1:
+                        idx_dest_col = idx
+                    elif ("PRODUCT" in celda_upper or re.search(r'\bCRI\b', celda_upper)) and idx_prod_col == -1:
+                        idx_prod_col = idx
+                    elif ("PIECES BOOKED" in celda_upper or "PCS BOOKED" in celda_upper) and idx_pcs_col == -1:
                         idx_pcs_col = idx
-                    elif "WEIGHT BOOKED" in celda_upper or "WT BOOKED" in celda_upper:
+                    elif ("WEIGHT BOOKED" in celda_upper or "WT BOOKED" in celda_upper) and idx_weight_col == -1:
                         if "CHW" not in celda_upper and "CHARGEABLE" not in celda_upper:
                             idx_weight_col = idx
 
@@ -117,15 +143,19 @@ def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
 
                 idx_awb = -1
                 for i in range(min(4, len(fila_l) - 1)):
-                    if re.fullmatch(r'\d{3}', fila_l[i]) and re.fullmatch(r'\d{8}', fila_l[i+1]):
+                    if re.fullmatch(r'\d{3}', fila_l[i]) and re.fullmatch(r'\d{8}', fila_l[i + 1]):
                         idx_awb = i
                         break
 
                 if idx_awb != -1:
-                    awb_actual = f"{fila_l[idx_awb]}-{fila_l[idx_awb+1]}"
+                    awb_actual = f"{fila_l[idx_awb]}-{fila_l[idx_awb + 1]}"
                     prioridad = 1
-                    if idx_awb + 2 < len(fila_l) and fila_l[idx_awb+2].isdigit():
-                        prioridad = int(fila_l[idx_awb+2])
+                    if idx_awb + 2 < len(fila_l) and fila_l[idx_awb + 2].isdigit():
+                        prioridad = int(fila_l[idx_awb + 2])
+
+                    orig = fila_l[idx_orig_col].upper()[:3] if (idx_orig_col != -1 and idx_orig_col < len(fila_l)) else ""
+                    dest = fila_l[idx_dest_col].upper()[:3] if (idx_dest_col != -1 and idx_dest_col < len(fila_l)) else ""
+                    producto = fila_l[idx_prod_col].strip() if (idx_prod_col != -1 and idx_prod_col < len(fila_l)) else ""
 
                     pcs = 0
                     peso = 0.0
@@ -137,14 +167,20 @@ def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
                         peso = limpiar_a_float(fila_l[idx_weight_col])
 
                     if pcs == 0 and peso == 0.0:
-                        nums = [limpiar_a_float(elem) for elem in fila_l[idx_awb+3:] if limpiar_a_float(elem) > 0]
+                        nums = [limpiar_a_float(elem) for elem in fila_l[idx_awb + 3:] if limpiar_a_float(elem) > 0]
                         if len(nums) >= 2:
                             pcs = int(nums[0])
                             peso = nums[1]
 
                     if awb_actual not in dict_registros:
-                        dict_registros[awb_actual] = ["", "", "", prioridad, pcs, peso]
+                        dict_registros[awb_actual] = [orig, dest, producto, prioridad, pcs, peso]
                     else:
+                        if orig and not dict_registros[awb_actual][0]:
+                            dict_registros[awb_actual][0] = orig
+                        if dest and not dict_registros[awb_actual][1]:
+                            dict_registros[awb_actual][1] = dest
+                        if producto and not dict_registros[awb_actual][2]:
+                            dict_registros[awb_actual][2] = producto
                         dict_registros[awb_actual][4] += pcs
                         dict_registros[awb_actual][5] += peso
 
@@ -168,14 +204,26 @@ def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
             if re.match(r'^\d{3}-\d{8}', linea_clean):
                 tokens = linea_clean.split()
                 awb = tokens[0]
+                orig = ""
+                dest = ""
+                producto = ""
                 prioridad = 1
                 pcs = 0
                 peso = 0.0
+
+                # Detectar ORIG y DEST en formato AAA-BBB o token AAA antes/después del AWB
+                m_ruta = re.search(r'\b([A-Z]{3})\s*-\s*([A-Z]{3})\b', linea_clean)
+                if m_ruta:
+                    orig, dest = m_ruta.group(1), m_ruta.group(2)
+                elif len(tokens) > 2 and re.fullmatch(r'[A-Z]{6}', tokens[1]):
+                    orig, dest = tokens[1][:3], tokens[1][3:]
 
                 idx_hk = next((i for i, t in enumerate(tokens) if t in ("HK", "WL", "BK")), None)
                 if idx_hk is not None and idx_hk >= 3:
                     peso = limpiar_a_float(tokens[idx_hk - 2])
                     pcs = int(limpiar_a_float(tokens[idx_hk - 3]))
+                    if idx_hk + 1 < len(tokens):
+                        producto = tokens[idx_hk + 1]
 
                 for i in range(1, len(tokens)):
                     if re.fullmatch(r'\d{1,2}', tokens[i]):
@@ -184,7 +232,7 @@ def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
                             prioridad = val_prio
                             break
 
-                dict_registros[awb] = ["", "", "", prioridad, pcs, peso]
+                dict_registros[awb] = [orig, dest, producto, prioridad, pcs, peso]
 
     registros_finales = [[awb] + datos for awb, datos in dict_registros.items()]
     if not registros_finales:
