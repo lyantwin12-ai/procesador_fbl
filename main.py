@@ -115,33 +115,54 @@ def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
     # 2. EXTRAER REGISTROS CON SOPORTE MULTILÍNEA Y COLUMNAS ORIG/DEST/PRODUCT
     if es_capacity_cut:
         awb_actual = None
-        # --- MOVER ESTAS 5 LÍNEAS AQUÍ (FUERA DEL FOR) ---
         idx_orig_col = -1
         idx_dest_col = -1
         idx_prod_col = -1
         idx_pcs_col = -1
         idx_weight_col = -1
+        len_encabezado = 0
+
+        def es_celda_numerica(texto):
+            t = str(texto).strip()
+            # Solo dígitos, espacios, puntos, comas y opcionalmente \ o /
+            return bool(t) and bool(re.fullmatch(r'[\d\.,\s\\]+', t))
 
         for tabla in tablas_paginas:
-            # Ya no se reinician a -1 aquí; se conservan para las tablas de continuación
             for fila in tabla:
                 fila_l = [re.sub(r'\s+', ' ', c).strip() if c else "" for c in fila]
+                encontro_header = False
                 for idx, celda in enumerate(fila_l):
                     celda_upper = re.sub(r'-\s+', '', celda.upper())
                     if ("AWB ORIGIN" in celda_upper or celda_upper == "ORIGIN") and idx_orig_col == -1:
                         idx_orig_col = idx
+                        encontro_header = True
                     elif ("AWB DESTINAT" in celda_upper or "DESTINATION" in celda_upper) and idx_dest_col == -1:
                         idx_dest_col = idx
+                        encontro_header = True
                     elif ("PRODUCT" in celda_upper or re.search(r'\bCRI\b', celda_upper)) and idx_prod_col == -1:
                         idx_prod_col = idx
+                        encontro_header = True
                     elif ("PIECES BOOKED" in celda_upper or "PCS BOOKED" in celda_upper) and idx_pcs_col == -1:
                         idx_pcs_col = idx
+                        encontro_header = True
                     elif ("WEIGHT BOOKED" in celda_upper or "WT BOOKED" in celda_upper) and idx_weight_col == -1:
                         if "CHW" not in celda_upper and "CHARGEABLE" not in celda_upper:
                             idx_weight_col = idx
+                            encontro_header = True
+                if encontro_header and len_encabezado == 0:
+                    len_encabezado = len(fila_l)
 
             for fila in tabla:
                 fila_l = [c.replace('\n', ' ').strip() if c else "" for c in fila]
+
+                # Si la tabla de continuación tiene menos columnas que el encabezado,
+                # ajustamos el desplazamiento (delta = 0 cuando tienen el mismo número de columnas)
+                delta = (len_encabezado - len(fila_l)) if (len_encabezado > 0 and len(fila_l) < len_encabezado) else 0
+                c_orig = idx_orig_col - delta if idx_orig_col != -1 else -1
+                c_dest = idx_dest_col - delta if idx_dest_col != -1 else -1
+                c_prod = idx_prod_col - delta if idx_prod_col != -1 else -1
+                c_pcs = idx_pcs_col - delta if idx_pcs_col != -1 else -1
+                c_weight = idx_weight_col - delta if idx_weight_col != -1 else -1
 
                 idx_awb = -1
                 for i in range(min(4, len(fila_l) - 1)):
@@ -155,21 +176,26 @@ def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
                     if idx_awb + 2 < len(fila_l) and fila_l[idx_awb + 2].isdigit():
                         prioridad = int(fila_l[idx_awb + 2])
 
-                    orig = fila_l[idx_orig_col].upper()[:3] if (idx_orig_col != -1 and idx_orig_col < len(fila_l)) else ""
-                    dest = fila_l[idx_dest_col].upper()[:3] if (idx_dest_col != -1 and idx_dest_col < len(fila_l)) else ""
-                    producto = fila_l[idx_prod_col].strip() if (idx_prod_col != -1 and idx_prod_col < len(fila_l)) else ""
+                    orig = fila_l[c_orig].upper()[:3] if (0 <= c_orig < len(fila_l)) else ""
+                    dest = fila_l[c_dest].upper()[:3] if (0 <= c_dest < len(fila_l)) else ""
+                    producto = fila_l[c_prod].strip() if (0 <= c_prod < len(fila_l)) else ""
 
                     pcs = 0
                     peso = 0.0
 
-                    if idx_pcs_col != -1 and idx_pcs_col < len(fila_l):
-                        pcs = int(limpiar_a_float(fila_l[idx_pcs_col]))
+                    if 0 <= c_pcs < len(fila_l) and es_celda_numerica(fila_l[c_pcs]):
+                        pcs = int(limpiar_a_float(fila_l[c_pcs]))
 
-                    if idx_weight_col != -1 and idx_weight_col < len(fila_l):
-                        peso = limpiar_a_float(fila_l[idx_weight_col])
+                    if 0 <= c_weight < len(fila_l) and es_celda_numerica(fila_l[c_weight]):
+                        peso = limpiar_a_float(fila_l[c_weight])
 
+                    # Respaldo solo con celdas estrictamente numéricas (evita Dimensions y Shipment remarks)
                     if pcs == 0 and peso == 0.0:
-                        nums = [limpiar_a_float(elem) for elem in fila_l[idx_awb + 3:] if limpiar_a_float(elem) > 0]
+                        nums = [
+                            limpiar_a_float(elem)
+                            for elem in fila_l[idx_awb + 3:]
+                            if es_celda_numerica(elem) and limpiar_a_float(elem) > 0
+                        ]
                         if len(nums) >= 2:
                             pcs = int(nums[0])
                             peso = nums[1]
@@ -190,11 +216,11 @@ def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
                     pcs_extra = 0
                     peso_extra = 0.0
 
-                    if idx_pcs_col != -1 and idx_pcs_col < len(fila_l):
-                        pcs_extra = int(limpiar_a_float(fila_l[idx_pcs_col]))
+                    if 0 <= c_pcs < len(fila_l) and es_celda_numerica(fila_l[c_pcs]):
+                        pcs_extra = int(limpiar_a_float(fila_l[c_pcs]))
 
-                    if idx_weight_col != -1 and idx_weight_col < len(fila_l):
-                        peso_extra = limpiar_a_float(fila_l[idx_weight_col])
+                    if 0 <= c_weight < len(fila_l) and es_celda_numerica(fila_l[c_weight]):
+                        peso_extra = limpiar_a_float(fila_l[c_weight])
 
                     if pcs_extra > 0 or peso_extra > 0:
                         dict_registros[awb_actual][4] += pcs_extra
