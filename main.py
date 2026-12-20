@@ -115,13 +115,15 @@ def procesar_pdf_bytes(pdf_bytes, nombre_pdf):
     # 2. EXTRAER REGISTROS CON SOPORTE MULTILÍNEA Y COLUMNAS ORIG/DEST/PRODUCT
     if es_capacity_cut:
         awb_actual = None
-        for tabla in tablas_paginas:
-            idx_orig_col = -1
-            idx_dest_col = -1
-            idx_prod_col = -1
-            idx_pcs_col = -1
-            idx_weight_col = -1
+        # --- MOVER ESTAS 5 LÍNEAS AQUÍ (FUERA DEL FOR) ---
+        idx_orig_col = -1
+        idx_dest_col = -1
+        idx_prod_col = -1
+        idx_pcs_col = -1
+        idx_weight_col = -1
 
+        for tabla in tablas_paginas:
+            # Ya no se reinician a -1 aquí; se conservan para las tablas de continuación
             for fila in tabla:
                 fila_l = [re.sub(r'\s+', ' ', c).strip() if c else "" for c in fila]
                 for idx, celda in enumerate(fila_l):
